@@ -3509,3 +3509,148 @@ do_dump_node(int nargs)
 
 	return Nnull_string;
 }
+
+/*
+ * Signal handling: signal(sig, "handler")
+ * Registers the named user function "handler()" to be called
+ * whenever signal sig is received.
+ *
+ * The awk function is stored in signal_handlers
+ *
+ * The C signal handler catches the signal and records:
+ * 1) signal_pending (a signal has occured)
+ * 2) signal_caught (array of flags, indicating which signal was caught)
+ *
+ * The interpreter loop (interpret.h) then checks signals between instructions
+ * and then runs the named user function that is registered.
+ */
+
+volatile sig_atomic_t signal_pending;
+static volatile sig_atomic_t signal_caught[NSIG];
+static NODE *signal_handlers[NSIG];	/* awk function, per signal */
+
+/* catch_signal --- C handler; must only set flags */
+
+static void
+catch_signal(int sig)
+{
+	signal_caught[sig] = 1;
+	signal_pending = 1;
+}
+
+/*
+ * call_signal_handler --- call the user-defined awk function f with no
+ * arguments.  Set up the same way as the PROCINFO["sorted_in"] comparison
+ * function in array.c (assoc_list() and sort_user_func()).
+ */
+
+static void
+call_signal_handler(NODE *f)
+{
+	// The following code references gawk's array.c,
+	// specifically in assoc_list() and sort_user_func() functions
+	// in order to create custom instructions to execute named user functions
+	INSTRUCTION *code;
+	NODE *r;
+	extern int currule;
+	int save_rule;
+
+	/* make function call instructions */
+	code = bcalloc(Op_func_call, 2, 0);
+	code->func_body = f;
+	code->func_name = NULL;		/* not needed, func_body already assigned */
+	(code + 1)->expr_count = 0;	/* function takes no arguments */
+	code->nexti = bcalloc(Op_stop, 1, 0);
+
+	/*
+	 * make non-redirected getline, exit, `next' and `nextfile' fatal in
+	 * callback function by setting currule in interpret()
+	 * to undefined (0).
+	 */
+
+	save_rule = currule;	/* save current rule */
+	currule = 0;
+
+	/* run the code with a nested call to the interpreter */
+	(void) (*interpret)(code);
+
+	// cleanup
+	/* the awk function's return value is on the stack, discard it */
+	r = POP();
+	DEREF(r);
+
+	currule = save_rule;	/* restore current rule */
+	bcfree(code->nexti);	/* Op_stop */
+	bcfree(code);		/* Op_func_call */
+}
+
+/* handle_signals --- call the awk function of each caught signal */
+
+void
+handle_signals(void)
+{
+	int sig;
+
+	signal_pending = 0;
+	for (sig = 1; sig < NSIG; sig++) {
+		if (signal_caught[sig]) {
+			signal_caught[sig] = 0;
+			call_signal_handler(signal_handlers[sig]);
+		}
+	}
+}
+
+/* do_signal --- register an awk function as the handler for a signal */
+
+NODE *
+do_signal(int nargs)
+{
+	// Step 1: get the 2 inputs as nodes
+	NODE *arg1, *arg2;
+	check_exact_args(nargs, "signal", 2);
+	POP_TWO_SCALARS(arg1, arg2);
+
+	// Step 2: Convert arg1 into the signal to catch (number)
+	int sig = (int) force_number(arg1)->numbr;
+
+	// Step 3: Convert arg2 into the name of the wanted named user function
+	char save;
+	force_string(arg2);
+	str_terminate(arg2, save); // add \0 terminal character for C compat (restored later)
+	const char *name = arg2->stptr;
+
+	// Step 4: Check the name and get the function (same checks as array.c)
+	const char *sp;
+	for (sp = name; *sp != '\0' && ! isspace((unsigned char) *sp); sp++)
+		continue;
+	/* empty string or string with space(s) not valid as function name */
+	if (sp == name || *sp != '\0')
+		fatal(_("`%s' is invalid as a function name"), name);
+
+	NODE *handler = lookup(name);
+	if (handler == NULL || handler->type != Node_func)
+		fatal(_("signal handler function `%s' is not defined"), name);
+
+	// Step 5: Free resources
+	str_restore(arg2, save);
+	DEREF(arg1);
+	DEREF(arg2);
+
+	if (sig < 1 || sig >= NSIG) {
+		update_ERRNO_int(EINVAL);
+		return make_number(-1);
+	}
+
+	// Step 6: Register the signal handler
+	signal_handlers[sig] = handler;
+	struct sigaction sa;
+	sa.sa_handler = catch_signal;
+	sigfillset(&sa.sa_mask);
+	sa.sa_flags = SA_RESTART;
+	if (sigaction(sig, &sa, NULL) < 0) {
+		update_ERRNO_int(errno);
+		return make_number(-1);
+	}
+
+	return make_number(0);
+}

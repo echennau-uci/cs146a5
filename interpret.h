@@ -90,6 +90,9 @@ r_interpret(INSTRUCTION *code)
 
 	/* forever {  */
 top:
+		if (signal_pending)
+			handle_signals();
+
 		if (pc->source_line > 0)
 			sourceline = pc->source_line;
 
